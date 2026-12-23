@@ -4,3 +4,7 @@ src/**
 .gitignore
 tsconfig.json
 **/*.map
+test/**
+.missionport/**
+.claude/**
+node_modules/**

@@ -1,174 +1,197 @@
 import * as vscode from 'vscode';
-import * as fs from 'fs';
-import * as path from 'path';
+import * as core from './core';
 
-let statusBarItem: vscode.StatusBarItem;
+function root(): string | undefined {
+    return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+}
+
+interface State { files: core.MissionFile[]; active?: core.MissionFile; error?: string }
+
+function load(): State {
+    const r = root();
+    if (!r) { return { files: [] }; }
+    try {
+        const files = core.loadMissions(r);
+        return { files, active: core.findActive(files, core.readSession(r)) };
+    } catch (e) {
+        return { files: [], error: (e as Error).message };
+    }
+}
 
 export function activate(context: vscode.ExtensionContext) {
     const provider = new MissionPortProvider();
+    const bar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
+    bar.command = 'missionport.setActive';
 
-    // Status bar
-    statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
-    statusBarItem.command = 'missionport.injectContext';
-    context.subscriptions.push(statusBarItem);
-    updateStatusBar(provider);
+    const refresh = () => { provider.refresh(); updateStatusBar(bar); };
+    const command = (id: string, run: (item?: MissionItem) => unknown) =>
+        vscode.commands.registerCommand(id, async (item?: MissionItem) => {
+            try { await run(item); }
+            catch (e) { vscode.window.showErrorMessage(`MissionPort: ${(e as Error).message}`); }
+            refresh();
+        });
 
-    // Sidebar tree view
-    vscode.window.registerTreeDataProvider('missionport.notebooks', provider);
+    // Any project file may be a watched rule file, so re-check shortly after edits settle.
+    let pending: NodeJS.Timeout | undefined;
+    const changed = (uri: vscode.Uri) => {
+        if (/[\\/](node_modules|\.git)[\\/]/.test(uri.fsPath)) { return; }
+        clearTimeout(pending);
+        pending = setTimeout(refresh, 500);
+    };
+    const watcher = vscode.workspace.createFileSystemWatcher('**/*');
+    watcher.onDidChange(changed);
+    watcher.onDidCreate(changed);
+    watcher.onDidDelete(changed);
 
-    // Commands
     context.subscriptions.push(
-        vscode.commands.registerCommand('missionport.injectContext', () => {
-            provider.injectContext();
-        }),
-        vscode.commands.registerCommand('missionport.refresh', () => {
-            provider.refresh();
-            updateStatusBar(provider);
-        })
+        bar, watcher, { dispose: () => clearTimeout(pending) },
+        vscode.window.registerTreeDataProvider('missionport.notebooks', provider),
+        command('missionport.refresh', () => undefined),
+        command('missionport.injectContext', pullContext),
+        command('missionport.setActive', setActive),
+        command('missionport.markReviewed', markReviewed),
+        command('missionport.connectClaude', connectClaude)
     );
-
-    // Watch .missionport/ folder for changes
-    const watcher = vscode.workspace.createFileSystemWatcher('**/.missionport/*.md');
-    watcher.onDidChange(() => { provider.refresh(); updateStatusBar(provider); });
-    watcher.onDidCreate(() => { provider.refresh(); updateStatusBar(provider); });
-    watcher.onDidDelete(() => { provider.refresh(); updateStatusBar(provider); });
-    context.subscriptions.push(watcher);
+    refresh();
 }
 
-function updateStatusBar(provider: MissionPortProvider) {
-    const files = provider.getMissionFiles();
-    if (files.length > 0) {
-        statusBarItem.text = `$(rocket) MissionPort: ${files.length} context file${files.length > 1 ? 's' : ''} loaded`;
-        statusBarItem.tooltip = 'Click to inject mission context';
-        statusBarItem.backgroundColor = undefined;
+function updateStatusBar(bar: vscode.StatusBarItem) {
+    const { files, active, error } = load();
+    bar.backgroundColor = undefined;
+    if (error) {
+        bar.text = '$(error) MissionPort: settings error';
+        bar.tooltip = error;
+    } else if (!files.length) {
+        bar.text = '$(rocket) MissionPort: No context';
+        bar.tooltip = 'Add .md files to the .missionport/ folder';
+    } else if (!active) {
+        bar.text = '$(warning) MissionPort: Pick active project';
+        bar.tooltip = 'Claude Code gets the active project only';
     } else {
-        statusBarItem.text = `$(warning) MissionPort: No context`;
-        statusBarItem.tooltip = 'Add .md files to .missionport/ folder';
-        statusBarItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+        const icon = { ready: 'rocket', warning: 'warning', blocked: 'error' }[active.status];
+        bar.text = `$(${icon}) MissionPort: ${active.name}${active.status === 'ready' ? '' : ` (${active.status})`}`;
+        bar.tooltip = `${active.reason}. Click to change the active project.`;
     }
-    statusBarItem.show();
+    if (error || active?.status === 'blocked') {
+        bar.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
+    } else if (active?.status === 'warning') {
+        bar.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+    }
+    bar.show();
+}
+
+function requireFiles(): { root: string; state: State } {
+    const r = root();
+    const state = load();
+    if (state.error) { throw new Error(state.error); }
+    if (!r || !state.files.length) {
+        throw new Error('No context files found. Add .md files to the .missionport/ folder in your workspace.');
+    }
+    return { root: r, state };
+}
+
+const toPick = (f: core.MissionFile) => ({ label: f.name, description: f.status, detail: f.reason, file: f });
+
+/** Clipboard route, for Claude.ai and other chats. */
+async function pullContext() {
+    const { root: r, state } = requireFiles();
+    let files = state.files;
+    if (files.length > 1) {
+        const picked = await vscode.window.showQuickPick(
+            files.map(f => ({ ...toPick(f), picked: f.name === state.active?.name })),
+            { canPickMany: true, placeHolder: 'Which projects should this session know about?' });
+        if (!picked?.length) { return; }
+        files = picked.map(p => p.file);
+    }
+    const blocked = files.filter(f => f.status === 'blocked');
+    if (blocked.length) {
+        const choice = await vscode.window.showErrorMessage(
+            `MissionPort blocked this pull. ${blocked.map(f => `${f.name}: ${f.reason}`).join('; ')}. Nothing was copied.`,
+            'Open File');
+        if (choice) { await vscode.window.showTextDocument(vscode.Uri.file(blocked[0].filePath)); }
+        return;
+    }
+    await vscode.env.clipboard.writeText(core.buildBlock(files));
+    core.updateSession(r, { injectedAt: new Date().toISOString(), agentTarget: 'clipboard' });
+    const names = files.map(f => f.name).join(', ');
+    const warned = files.filter(f => f.status === 'warning');
+    if (warned.length) {
+        vscode.window.showWarningMessage(`MissionPort: Copied ${names}, but check ${warned.map(f => `${f.name} (${f.reason})`).join(', ')}.`);
+    } else {
+        vscode.window.showInformationMessage(`MissionPort: Copied ${names}. Paste it into your session.`);
+    }
+}
+
+async function chooseOne(item: MissionItem | undefined, placeHolder: string): Promise<core.MissionFile | undefined> {
+    const { state } = requireFiles();
+    if (item?.file) { return state.files.find(f => f.name === item.file!.name); }
+    return (await vscode.window.showQuickPick(state.files.map(toPick), { placeHolder }))?.file;
+}
+
+async function setActive(item?: MissionItem) {
+    const file = await chooseOne(item, 'Which project is Claude Code working on?');
+    if (file) { core.updateSession(root()!, { activeNotebook: file.name }); }
+}
+
+async function markReviewed(item?: MissionItem) {
+    const file = await chooseOne(item, 'Which file did you review?');
+    if (!file) { return; }
+    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(file.filePath));
+    await vscode.window.showTextDocument(doc);
+    if (doc.isDirty) { throw new Error(`Save ${file.name}.md first, then mark it reviewed.`); }
+    const review = core.captureReview(root()!, file.name);
+    const changes = file.changes.length ? `Since your last review:\n${file.changes.slice(0, 15).join('\n')}${file.changes.length > 15 ? `\nand ${file.changes.length - 15} more` : ''}\n\n` : '';
+    const ok = await vscode.window.showWarningMessage(
+        `Mark ${file.name} as reviewed?`,
+        { modal: true, detail: `${changes}Only do this if you checked the rules still hold. Agents will treat them as current until a watched file changes.` },
+        'I checked it');
+    if (!ok) { return; }
+    core.saveReview(root()!, file.name, review);
+}
+
+async function connectClaude() {
+    const { root: r } = requireFiles();
+    const ok = await vscode.window.showInformationMessage(
+        'Connect MissionPort to Claude Code in this project?',
+        { modal: true, detail: `This adds two hooks to .claude/settings.json and a script at .missionport/${core.HOOK_FILE}. While the active file is blocked, Claude Code will refuse prompts in this project. Node.js must be installed.` },
+        'Connect');
+    if (!ok) { return; }
+    core.connectClaude(r);
+    vscode.window.showInformationMessage('MissionPort: Connected. Start a new Claude Code session in this folder to load the active project.');
 }
 
 class MissionPortProvider implements vscode.TreeDataProvider<MissionItem> {
-    private _onDidChangeTreeData = new vscode.EventEmitter<MissionItem | undefined>();
-    readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
+    private changed = new vscode.EventEmitter<MissionItem | undefined>();
+    readonly onDidChangeTreeData = this.changed.event;
 
-    refresh() {
-        this._onDidChangeTreeData.fire(undefined);
-    }
-
-    getMissionFolder(): string | undefined {
-        const workspaceFolders = vscode.workspace.workspaceFolders;
-        if (!workspaceFolders) { return undefined; }
-        return path.join(workspaceFolders[0].uri.fsPath, '.missionport');
-    }
-
-    getMissionFiles(): string[] {
-        const folder = this.getMissionFolder();
-        if (!folder || !fs.existsSync(folder)) { return []; }
-        return fs.readdirSync(folder)
-            .filter(f => f.endsWith('.md'))
-            .map(f => path.join(folder, f));
-    }
-
-    getTreeItem(element: MissionItem): vscode.TreeItem {
-        return element;
-    }
-
+    refresh() { this.changed.fire(undefined); }
+    getTreeItem(element: MissionItem) { return element; }
     getChildren(): MissionItem[] {
-        const files = this.getMissionFiles();
-        if (files.length === 0) {
-            return [new MissionItem(
-                'No context files found',
-                '',
-                vscode.TreeItemCollapsibleState.None,
-                'info'
-            )];
-        }
-        return files.map(f => {
-            const name = path.basename(f, '.md');
-            const stat = fs.statSync(f);
-            const ageHours = (Date.now() - stat.mtimeMs) / (1000 * 60 * 60);
-            const stale = ageHours > 24;
-            return new MissionItem(name, f, vscode.TreeItemCollapsibleState.None, stale ? 'stale' : 'active');
-        });
-    }
-
-    injectContext() {
-        const files = this.getMissionFiles();
-        if (files.length === 0) {
-            vscode.window.showWarningMessage(
-                'MissionPort: No context files found. Add .md files to the .missionport/ folder in your workspace.'
-            );
-            return;
-        }
-
-        // Check for stale critical context
-        const staleFiles = files.filter(f => {
-            const stat = fs.statSync(f);
-            const ageHours = (Date.now() - stat.mtimeMs) / (1000 * 60 * 60);
-            return ageHours > 24;
-        });
-
-        if (staleFiles.length > 0) {
-            const names = staleFiles.map(f => path.basename(f, '.md')).join(', ');
-            vscode.window.showWarningMessage(
-                `MissionPort: Stale context detected (${names}). Update before injecting into a critical session.`
-            );
-        }
-
-        // Build the four-layer context block
-        let contextBlock = '--- MISSIONPORT CONTEXT ---\n';
-        contextBlock += `Injected: ${new Date().toISOString()}\n`;
-        contextBlock += `Files: ${files.map(f => path.basename(f, '.md')).join(', ')}\n`;
-
-        for (const f of files) {
-            const name = path.basename(f, '.md');
-            const content = fs.readFileSync(f, 'utf8');
-            contextBlock += `\n${'='.repeat(40)}\n## ${name.toUpperCase()}\n${'='.repeat(40)}\n${content}\n`;
-        }
-        contextBlock += '\n--- END MISSIONPORT CONTEXT ---';
-
-        vscode.env.clipboard.writeText(contextBlock).then(() => {
-            vscode.window.showInformationMessage(
-                'MissionPort: Context copied to clipboard. Paste into your agent session to begin.'
-            );
-        });
+        const { files, active, error } = load();
+        if (error) { return [new MissionItem(error)]; }
+        if (!files.length) { return [new MissionItem('No context files found')]; }
+        return files.map(f => new MissionItem(f.name, f, f.name === active?.name));
     }
 }
 
 class MissionItem extends vscode.TreeItem {
-    constructor(
-        public readonly label: string,
-        public readonly filePath: string,
-        public readonly collapsibleState: vscode.TreeItemCollapsibleState,
-        public readonly status: 'active' | 'stale' | 'info'
-    ) {
-        super(label, collapsibleState);
-
-        if (status === 'active') {
-            this.iconPath = new vscode.ThemeIcon('check', new vscode.ThemeColor('testing.iconPassed'));
-            this.description = 'ready';
-            this.tooltip = 'Context is fresh — ready to inject';
-        } else if (status === 'stale') {
-            this.iconPath = new vscode.ThemeIcon('warning', new vscode.ThemeColor('problemsWarningIcon.foreground'));
-            this.description = 'stale — update before session';
-            this.tooltip = 'Context file is older than 24 hours. Update from NotebookLM before injecting.';
-        } else {
+    constructor(label: string, public readonly file?: core.MissionFile, active = false) {
+        super(label, vscode.TreeItemCollapsibleState.None);
+        if (!file) {
             this.iconPath = new vscode.ThemeIcon('info');
-            this.tooltip = 'Add .md files to the .missionport/ folder in your workspace root';
+            return;
         }
-
-        if (filePath) {
-            this.command = {
-                command: 'vscode.open',
-                title: 'Open',
-                arguments: [vscode.Uri.file(filePath)]
-            };
-        }
+        const [icon, color] = {
+            ready: ['check', 'testing.iconPassed'],
+            warning: ['warning', 'problemsWarningIcon.foreground'],
+            blocked: ['error', 'problemsErrorIcon.foreground']
+        }[file.status];
+        this.iconPath = new vscode.ThemeIcon(icon, new vscode.ThemeColor(color));
+        this.description = `${active ? 'active, ' : ''}${file.status}`;
+        this.tooltip = file.reason;
+        this.contextValue = 'mission';
+        this.command = { command: 'vscode.open', title: 'Open', arguments: [vscode.Uri.file(file.filePath)] };
     }
 }
 
-export function deactivate() {
-    statusBarItem?.dispose();
-}
+export function deactivate() { }
