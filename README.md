@@ -14,6 +14,22 @@ MissionPort closes that gap.
 
 ---
 
+## See It Work
+
+AI coding agents will work confidently from outdated rules, because nothing tells them the rules are old. MissionPort checks before each prompt.
+
+![MissionPort refusing a Claude Code prompt after a rule file changed](media/blocked.png)
+
+*Three crops from one screenshot, taken December 24, 2026.*
+
+This is Claude Code on [Continuum](https://github.com/GodSpeed313/Continuum), an AI governance project. I had reviewed its rules, then added one file to `docs/`, where its rules live. The next prompt was refused, and the message named the file: `docs/test.md was added`. When I deleted the file, the block cleared by itself.
+
+There is no override for critical rules. A person has to check them and mark them reviewed.
+
+This proves the agent gets rules a person has checked. It does not prove the agent follows them.
+
+---
+
 ## How It Works
 
 MissionPort reads structured context files from a `.missionport/` folder in your workspace and injects them into your agent session using a four-layer format:
@@ -27,26 +43,57 @@ MissionPort reads structured context files from a `.missionport/` folder in your
 
 ---
 
-## Current State — v0.0.1 (Workaround Prototype)
+## Current State: v0.2.0
 
-NotebookLM does not currently expose a public API. This version uses a local folder approach as a functional bridge until one exists.
+NotebookLM is still a manual step: export what matters as Markdown and put it in `.missionport/`. MissionPort then checks each file and controls what reaches your agent.
 
-**What's built:**
+| File state | What happens |
+| --- | --- |
+| Reviewed, nothing changed since, all four layers present | Delivered |
+| Never reviewed, or something changed since, no critical rules | Delivered with a warning |
+| Never reviewed, or something changed since, contains `@priority: critical` | **Blocked. There is no override.** |
+| Any layer missing or empty | **Blocked** |
 
-- VS Code sidebar panel listing `.missionport/*.md` context files
-- Freshness indicator — green check (ready) or yellow warning (stale, >24h)
-- Status bar item showing active context file count
-- `MissionPort: Pull Mission Context` command — assembles and copies the full four-layer context block to clipboard, ready to paste into any AI agent session
-- File watcher — sidebar updates automatically when `.missionport/` files change
+**Commands**
 
-**The workaround flow:**
+- `Set Active Project`: choose the one project Claude Code receives
+- `Connect Claude Code`: load the active project at session start, and refuse prompts while it is blocked
+- `Pull Mission Context`: copy one or more projects to the clipboard, for Claude.ai and other chats
+- `Mark Reviewed`: record that you checked the rules, and what the project looked like when you did
 
-1. Export summaries and key content from NotebookLM as Markdown
-2. Place them in the `.missionport/` folder in your workspace root
-3. Run `MissionPort: Pull Mission Context` from the command palette
-4. Paste the context block into your agent session
+**Known limits**
 
-**Known limitation:** The manual export step cannot be automated until a NotebookLM API exists. Stale context for critical constraints is flagged but not hard-blocked in this version.
+- Blocking stops new prompts in Claude Code until the file is fixed. It cannot interrupt a task already running, and for clipboard use it only stops the copy.
+- The RESOLUTION TRACE rule is an instruction to the agent. MissionPort does not detect or enforce it.
+- Only changes inside the project folder are seen. A decision made in NotebookLM or in your head doesn't count until it is written into a watched file.
+- **An agent could approve itself.** Reviews are saved in `.missionport/_reviews.json`, an ordinary project file. An agent with write access could edit it. A fix is planned.
+- **A crash probably lets prompts through.** If the hook fails or Node.js is missing, Claude Code is expected to continue. A fix is planned.
+- A block names the files that changed, not what changed inside them.
+- `Mark Reviewed` trusts you. It cannot tell whether you read the file.
+- Context for Claude Code must stay under 9,500 characters per project. Longer files are blocked, not cut.
+- Only the first folder of a multi-folder workspace is read.
+
+---
+
+## Context File Format
+
+```markdown
+---
+watch: docs, CLAUDE.md
+---
+WHY
+  The intent behind the rules
+WHAT
+  - Active constraints
+BOUNDARIES
+  - Limits for this session
+PRECEDENCE (@priority: critical)
+  - Rules no agent may override
+```
+
+**There is no time limit.** `Mark Reviewed` takes a fingerprint of the watched files and of the context file itself, saved in `.missionport/_reviews.json`. The review holds until one of them changes, and the block names what changed.
+
+`watch:` lists files or folders, separated by commas. Without it, MissionPort watches `docs/` and `CLAUDE.md` if they exist.
 
 ---
 
@@ -59,6 +106,7 @@ NotebookLM does not currently expose a public API. This version uses a local fol
   rift.md             <- Intent-to-policy design spec
   creative-os.md      <- North Star declaration + violation types
   melody-maestro.md   <- Active governance rules + dogfood context
+  _reviews.json       <- What the project looked like at each review
   _session.json       <- Active notebook, injection timestamp, agent target
 ```
 
@@ -70,20 +118,20 @@ NotebookLM does not currently expose a public API. This version uses a local fol
 
 ```bash
 npm install
-npm run compile
+npm test
 ```
 
 Press `F5` in VS Code (or **Run > Start Debugging**) to launch the Extension Development Host.
 
-Add `.md` files to a `.missionport/` folder in any workspace. The sidebar will detect them automatically.
+Add `.md` files to a `.missionport/` folder in any workspace. The sidebar will detect them automatically. After updating the extension, run `Connect Claude Code` again to refresh the hook script.
 
 ---
 
 ## Roadmap
 
 - [ ] Browser extension layer — reads NotebookLM page content and syncs to `.missionport/` folder automatically
-- [ ] Two-tier staleness enforcement — advisory warning for informational context, hard-fail block for `@priority: critical` constraints
-- [ ] `_session.json` integration — track injection timestamp and active notebook per session
+- [x] Two-tier staleness enforcement — advisory warning for informational context, hard-fail block for `@priority: critical` constraints
+- [x] `_session.json` integration — track injection timestamp and active notebook per session
 - [ ] NotebookLM API integration (when available) — `.missionport/` folder becomes a live API cache
 
 ---

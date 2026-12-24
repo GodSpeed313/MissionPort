@@ -1,25 +1,42 @@
 {
   "name": "missionport",
   "displayName": "MissionPort",
-  "description": "Bridge NotebookLM to your developer workspace",
-  "version": "0.0.1",
+  "description": "Give AI coding agents your project rules at session start, and block critical rules that are out of date",
+  "version": "0.2.0",
   "publisher": "godspeed313",
   "engines": {
     "vscode": "^1.90.0"
   },
-  "categories": ["Other"],
-  "activationEvents": [],
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "workspaceContains:.missionport"
+  ],
   "main": "./out/extension.js",
   "contributes": {
     "commands": [
       {
         "command": "missionport.injectContext",
-        "title": "MissionPort: Pull Mission Context"
+        "title": "MissionPort: Pull Mission Context",
+        "icon": "$(copy)"
       },
       {
         "command": "missionport.refresh",
         "title": "MissionPort: Refresh",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "missionport.setActive",
+        "title": "MissionPort: Set Active Project"
+      },
+      {
+        "command": "missionport.markReviewed",
+        "title": "MissionPort: Mark Reviewed"
+      },
+      {
+        "command": "missionport.connectClaude",
+        "title": "MissionPort: Connect Claude Code"
       }
     ],
     "viewsContainers": {
@@ -51,17 +68,34 @@
           "when": "view == missionport.notebooks",
           "group": "navigation"
         }
+      ],
+      "view/item/context": [
+        {
+          "command": "missionport.setActive",
+          "when": "view == missionport.notebooks && viewItem == mission",
+          "group": "1@1"
+        },
+        {
+          "command": "missionport.markReviewed",
+          "when": "view == missionport.notebooks && viewItem == mission",
+          "group": "1@2"
+        }
       ]
     }
   },
   "scripts": {
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
-    "watch": "tsc -watch -p ./"
+    "watch": "tsc -watch -p ./",
+    "test": "npm run compile && node --test test/*.test.js"
   },
   "devDependencies": {
     "@types/vscode": "^1.90.0",
     "@types/node": "^20.0.0",
     "typescript": "^5.4.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/GodSpeed313/MissionPort.git"
   }
 }

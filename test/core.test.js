@@ -1,0 +1,148 @@
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs'), os = require('os'), path = require('path');
+const { execFileSync } = require('child_process');
+const core = require('../out/core.js');
+
+const NOW = new Date(2026, 11, 22, 19, 0);
+const body = (rule = '- Human review (@priority: critical)') =>
+    `WHY\n  intent\nWHAT\n  - rule\nBOUNDARIES\n  - goal\nPRECEDENCE\n  ${rule}\n`;
+function project(files, session) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mp-'));
+    fs.mkdirSync(path.join(root, '.missionport'));
+    for (const [n, c] of Object.entries(files)) { fs.writeFileSync(path.join(root, '.missionport', n), c); }
+    if (session !== undefined) { fs.writeFileSync(path.join(root, '.missionport', '_session.json'), typeof session === 'string' ? session : JSON.stringify(session)); }
+    return root;
+}
+const ctx = o => o.hookSpecificOutput.additionalContext;
+let n = 0;
+const sid = () => `test-${process.pid}-${++n}`;
+
+const write = (root, f, c) => { fs.mkdirSync(path.dirname(path.join(root, f)), { recursive: true }); fs.writeFileSync(path.join(root, f), c); };
+const review = (root, ...names) => names.forEach(x => core.saveReview(root, x, core.captureReview(root, x, NOW)));
+const first = root => core.loadMissions(root)[0];
+
+test('unreviewed critical rules block, informational ones warn', () => {
+    assert.equal(first(project({ 'a.md': body() })).status, 'blocked');
+    assert.equal(first(project({ 'a.md': body('- none') })).status, 'warning');
+});
+test('a review never expires while nothing changes', () => {
+    const root = project({ 'a.md': body() });
+    write(root, 'docs/x.md', 'one');
+    core.saveReview(root, 'a', core.captureReview(root, 'a', new Date(2020, 0, 1)));
+    fs.utimesSync(path.join(root, 'docs/x.md'), new Date(), new Date());
+    assert.equal(first(root).status, 'ready');
+    assert.equal(core.runHook(root, 'UserPromptSubmit', sid(), new Date(2040, 0, 1)).decision, undefined);
+});
+test('changed, added and removed rule files block, by name', () => {
+    const root = project({ 'a.md': body() });
+    write(root, 'docs/x.md', 'one'); write(root, 'CLAUDE.md', 'c'); write(root, 'src/app.py', 'code');
+    review(root, 'a');
+    write(root, 'src/app.py', 'new code');
+    assert.equal(first(root).status, 'ready');
+    write(root, 'docs/x.md', 'two'); write(root, 'docs/deep/y.md', 'new'); fs.rmSync(path.join(root, 'CLAUDE.md'));
+    const f = first(root);
+    assert.equal(f.status, 'blocked');
+    assert.deepEqual(f.changes, ['CLAUDE.md was removed', 'docs/deep/y.md was added', 'docs/x.md changed']);
+    review(root, 'a');
+    assert.equal(first(root).status, 'ready');
+});
+test('editing the mission file itself needs a new review', () => {
+    const root = project({ 'a.md': body() });
+    review(root, 'a');
+    write(root, '.missionport/a.md', body() + '  - sneaky (caf\u00e9)\n');
+    assert.equal(first(root).status, 'blocked');
+    review(root, 'a');
+    assert.equal(first(root).status, 'ready');
+});
+test('line endings alone are not a change', () => {
+    const root = project({ 'a.md': body() });
+    write(root, 'docs/x.md', 'one\ntwo\n');
+    review(root, 'a');
+    write(root, 'docs/x.md', 'one\r\ntwo\r\n'); write(root, '.missionport/a.md', '\uFEFF' + body().replace(/\n/g, '\r\n'));
+    assert.equal(first(root).status, 'ready');
+});
+test('custom watch paths work, and bad ones fail closed', () => {
+    const root = project({ 'a.md': `---\nwatch: [rules, "spec.md"]\n---\n${body()}` });
+    write(root, 'rules/r.md', '1'); write(root, 'spec.md', '1'); write(root, 'docs/x.md', '1');
+    review(root, 'a');
+    write(root, 'docs/x.md', '2');
+    assert.equal(first(root).status, 'ready');
+    fs.rmSync(path.join(root, 'spec.md'));
+    assert.equal(first(root).status, 'blocked');
+    write(root, '.missionport/a.md', `---\nwatch: ../other\n---\n${body()}`);
+    assert.throws(() => core.captureReview(root, 'a'), /outside/);
+});
+test('missing and empty layers block, by name', () => {
+    const root = project({ 'a.md': 'random notes' });
+    review(root, 'a');
+    assert.deepEqual(first(root).missingLayers, ['WHY', 'WHAT', 'BOUNDARIES', 'PRECEDENCE']);
+    write(root, '.missionport/a.md', body().replace('  - goal\n', ''));
+    assert.deepEqual(first(root).missingLayers, ['BOUNDARIES']);
+});
+test('hook loads the active project only', () => {
+    const root = project({ 'a.md': body('AAA'), 'b.md': body('BBB') }, { activeNotebook: 'a', notes: 'keep' });
+    review(root, 'a', 'b');
+    const out = core.runHook(root, 'SessionStart', sid(), NOW);
+    assert.match(ctx(out), /AAA/);
+    assert.doesNotMatch(ctx(out), /BBB/);
+    assert.equal(core.readSession(root).notes, 'keep');
+    assert.equal(core.readSession(root).injectedAt, NOW.toISOString());
+});
+test('hook withholds rules in every failure case', () => {
+    const cases = [
+        project({ 'a.md': body('SECRETRULE @priority: critical') }),
+        project({ 'a.md': body('SECRETRULE'), 'b.md': body() }),
+        project({ 'a.md': body('SECRETRULE') }, { activeNotebook: 'gone' }),
+        project({ 'a.md': body('SECRETRULE') }, '{bad'),
+        project({ 'a.md': body('SECRETRULE' + 'x'.repeat(10000)) }),
+        project({})];
+    for (const root of cases.slice(1)) { try { for (const f of fs.readdirSync(path.join(root, '.missionport')).filter(f => f.endsWith('.md'))) { review(root, f.slice(0, -3)); } } catch { } }
+    for (const root of cases) {
+        const out = core.runHook(root, 'SessionStart', sid(), NOW);
+        assert.match(out.systemMessage, /BLOCKED/);
+        assert.doesNotMatch(ctx(out), /SECRETRULE/);
+        const prompt = core.runHook(root, 'UserPromptSubmit', sid(), NOW);
+        assert.equal(prompt.decision, 'block');
+        assert.doesNotMatch(JSON.stringify(prompt), /SECRETRULE/);
+    }
+});
+test('connecting keeps existing settings, is repeatable, and the hook runs', () => {
+    const root = project({ 'a.md': body() });
+    fs.writeFileSync(path.join(root, 'package.json'), '{"type":"module"}');
+    fs.mkdirSync(path.join(root, '.claude'));
+    const file = path.join(root, '.claude', 'settings.json');
+    fs.writeFileSync(file, JSON.stringify({ model: 'x', hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'mine' }] }] } }));
+    review(root, 'a');
+    core.connectClaude(root); core.connectClaude(root);
+    const s = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(s.model, 'x');
+    assert.equal(s.hooks.SessionStart.length, 2);
+    assert.equal(s.hooks.UserPromptSubmit.length, 1);
+    const h = s.hooks.SessionStart[1].hooks[0];
+    const out = JSON.parse(execFileSync(h.command, h.args.map(a => a.replace('${CLAUDE_PROJECT_DIR}', root)), { input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: sid() }), env: { ...process.env, CLAUDE_PROJECT_DIR: root } }));
+    assert.match(ctx(out), /MISSIONPORT CONTEXT/);
+});
+test('connecting refuses to overwrite broken settings', () => {
+    const root = project({ 'a.md': body() });
+    fs.mkdirSync(path.join(root, '.claude'));
+    fs.writeFileSync(path.join(root, '.claude', 'settings.json'), '{oops');
+    assert.throws(() => core.connectClaude(root));
+    assert.equal(fs.readFileSync(path.join(root, '.claude', 'settings.json'), 'utf8'), '{oops');
+});
+test('a session is stopped when rules change, then gets the new ones after review', () => {
+    const root = project({ 'a.md': body() });
+    write(root, 'docs/x.md', 'one');
+    const id = sid();
+    const prompt = () => core.runHook(root, 'UserPromptSubmit', id, NOW);
+    core.runHook(root, 'SessionStart', id, NOW);
+    assert.equal(prompt().decision, 'block');
+    review(root, 'a');
+    assert.match(ctx(prompt()), /RESOLUTION TRACE/);
+    assert.deepEqual(prompt(), {});
+    write(root, 'docs/x.md', 'two');
+    assert.match(prompt().reason, /docs\/x\.md changed/);
+    write(root, '.missionport/a.md', body() + '  - NEWRULE\n');
+    review(root, 'a');
+    assert.match(ctx(prompt()), /NEWRULE/);
+});
