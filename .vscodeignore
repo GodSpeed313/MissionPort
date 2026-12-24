@@ -8,3 +8,5 @@ test/**
 .missionport/**
 .claude/**
 node_modules/**
+media/**
+images/**

@@ -14,6 +14,22 @@ MissionPort closes that gap.
 
 ---
 
+## See It Work
+
+AI coding agents will work confidently from outdated rules, because nothing tells them the rules are old. MissionPort checks before each prompt.
+
+![MissionPort refusing a Claude Code prompt after a rule file changed](media/blocked.png)
+
+*Three crops from one screenshot, taken December 24, 2026.*
+
+This is Claude Code on [Continuum](https://github.com/GodSpeed313/Continuum), an AI governance project. I had reviewed its rules, then added one file to `docs/`, where its rules live. The next prompt was refused, and the message named the file: `docs/test.md was added`. When I deleted the file, the block cleared by itself.
+
+There is no override for critical rules. A person has to check them and mark them reviewed.
+
+This proves the agent gets rules a person has checked. It does not prove the agent follows them.
+
+---
+
 ## How It Works
 
 MissionPort reads structured context files from a `.missionport/` folder in your workspace and injects them into your agent session using a four-layer format:
@@ -50,6 +66,9 @@ NotebookLM is still a manual step: export what matters as Markdown and put it in
 - Blocking stops new prompts in Claude Code until the file is fixed. It cannot interrupt a task already running, and for clipboard use it only stops the copy.
 - The RESOLUTION TRACE rule is an instruction to the agent. MissionPort does not detect or enforce it.
 - Only changes inside the project folder are seen. A decision made in NotebookLM or in your head doesn't count until it is written into a watched file.
+- **An agent could approve itself.** Reviews are saved in `.missionport/_reviews.json`, an ordinary project file. An agent with write access could edit it. A fix is planned.
+- **A crash probably lets prompts through.** If the hook fails or Node.js is missing, Claude Code is expected to continue. A fix is planned.
+- A block names the files that changed, not what changed inside them.
 - `Mark Reviewed` trusts you. It cannot tell whether you read the file.
 - Context for Claude Code must stay under 9,500 characters per project. Longer files are blocked, not cut.
 - Only the first folder of a multi-folder workspace is read.
