@@ -58,7 +58,7 @@ export function findMissingLayers(body: string): string[] {
 
 // ---- Reviews: what the project looked like when a person last checked the rules ----
 
-export interface Review { reviewed: string; self: string; files: Record<string, string> }
+export interface Review { reviewed: string; self: string; files: Record<string, string>; signature?: string }
 
 const SKIP = new Set(['.git', '.missionport', 'node_modules']);
 
@@ -105,15 +105,45 @@ function compare(before: Record<string, string>, after: Record<string, string>):
         .map(n => `${n} ${!(n in after) ? 'was removed' : !(n in before) ? 'was added' : 'changed'}`);
 }
 
-export function evaluate(root: string, name: string, filePath: string, raw: string, review?: Review): MissionFile {
+// Reviews are signed so that editing _reviews.json by hand, or by an agent, doesn't count as a
+// review. VS Code keeps the private key in its secret storage. The hook only sees the public key.
+
+export function publicKeyFile(): string { return path.join(os.homedir(), '.missionport', 'review-key.pub'); }
+
+export function readPublicKey(): string | undefined {
+    const file = publicKeyFile();
+    return fs.existsSync(file) ? normalize(fs.readFileSync(file, 'utf8')) : undefined;
+}
+
+export function createKey(): string {
+    return crypto.generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+}
+
+export function publicKeyOf(privateKey: string): string {
+    return crypto.createPublicKey(privateKey).export({ type: 'spki', format: 'pem' }).toString();
+}
+
+function signedText(name: string, r: Review): Buffer {
+    const files = Object.keys(r.files).sort().map(f => [f, r.files[f]]);
+    return Buffer.from(JSON.stringify([name, r.reviewed, r.self, files]));
+}
+
+function isSigned(name: string, r: Review, publicKey?: string): boolean {
+    if (!publicKey || typeof r.signature !== 'string' || !r.files) { return false; }
+    try { return crypto.verify(null, signedText(name, r), publicKey, Buffer.from(r.signature, 'base64')); }
+    catch { return false; }
+}
+
+export function evaluate(root: string, name: string, filePath: string, raw: string, saved?: Review, publicKey = readPublicKey()): MissionFile {
     const { body, watch } = parse(raw);
     const critical = /@priority\s*:?\s*critical/i.test(body);
     const missingLayers = findMissingLayers(body);
+    const review = saved && isSigned(name, saved, publicKey) ? saved : undefined;
     let changes: string[] = [];
     let problem = '';
     let watched = 0;
     if (!review) {
-        problem = 'not reviewed yet';
+        problem = saved ? 'its saved review was not made by Mark Reviewed on this computer' : 'not reviewed yet';
     } else {
         try {
             const now = snapshot(root, watch);
@@ -163,8 +193,11 @@ export function captureReview(root: string, name: string, now = new Date()): Rev
     return { reviewed: today(now), self: hash(Buffer.from(body).toString('latin1')), files: snapshot(root, watch) };
 }
 
-export function saveReview(root: string, name: string, review: Review): void {
-    const next = { ...readReviews(root), [name]: review };
+export function saveReview(root: string, name: string, review: Review, privateKey: string): void {
+    const signature = crypto.sign(null, signedText(name, review), privateKey).toString('base64');
+    fs.mkdirSync(path.dirname(publicKeyFile()), { recursive: true });
+    fs.writeFileSync(publicKeyFile(), publicKeyOf(privateKey));
+    const next = { ...readReviews(root), [name]: { ...review, signature } };
     fs.writeFileSync(path.join(missionDir(root), '_reviews.json'), JSON.stringify(next, null, 2) + '\n');
 }
 
@@ -173,14 +206,14 @@ export function updateSession(root: string, patch: Session): void {
     fs.writeFileSync(path.join(missionDir(root), '_session.json'), JSON.stringify(next, null, 2) + '\n');
 }
 
-export function loadMissions(root: string): MissionFile[] {
+export function loadMissions(root: string, publicKey = readPublicKey()): MissionFile[] {
     const dir = missionDir(root);
     if (!fs.existsSync(dir)) { return []; }
     const reviews = readReviews(root);
     return fs.readdirSync(dir).filter(f => f.endsWith('.md')).sort().map(f => {
         const p = path.join(dir, f);
         const name = path.basename(f, '.md');
-        return evaluate(root, name, p, fs.readFileSync(p, 'utf8'), reviews[name]);
+        return evaluate(root, name, p, fs.readFileSync(p, 'utf8'), reviews[name], publicKey);
     });
 }
 
@@ -214,7 +247,7 @@ export interface HookOutput {
     systemMessage?: string;
     decision?: 'block';
     reason?: string;
-    hookSpecificOutput?: { hookEventName: string; additionalContext: string };
+    hookSpecificOutput?: { hookEventName: string; additionalContext?: string; permissionDecision?: 'deny' | 'ask'; permissionDecisionReason?: string };
 }
 
 type Delivery = { ok: true; file: MissionFile; block: string } | { ok: false; why: string };
@@ -277,42 +310,103 @@ export function runHook(root: string, event: string, sessionId: string, now = ne
     };
 }
 
-/** Adds the hooks to .claude/settings.json content, keeping everything else. Safe to repeat. */
+/**
+ * PreToolUse: keeps the agent from approving itself. Review records are off limits to its
+ * editing tools. Settings changes, and commands that mention these files, need a person's yes.
+ */
+export function guard(tool: string, input: any): HookOutput {
+    const decide = (permissionDecision: 'deny' | 'ask', permissionDecisionReason: string): HookOutput =>
+        ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision, permissionDecisionReason } });
+    const file = String(input?.file_path ?? input?.notebook_path ?? '').replace(/\\/g, '/');
+    if (/(^|\/)\.missionport\/(_reviews\.json|claude-hook\.cjs|review-key\.pub)$/i.test(file)) {
+        return decide('deny', 'MissionPort: only a person can approve rules, using Mark Reviewed in VS Code. Agents may not edit this file.');
+    }
+    if (/(^|\/)\.claude\/settings(\.local)?\.json$/i.test(file)) {
+        return decide('ask', 'MissionPort: this file controls the hooks that check your rules. Approve only if you expected this change.');
+    }
+    if (/^(Bash|PowerShell)$/.test(tool) && /_reviews\.json|claude-hook\.cjs|review-key\.pub|\.claude[\\/]+settings/i.test(String(input?.command ?? ''))) {
+        return decide('ask', 'MissionPort: this command mentions the files that check your rules. Approve only if you expected it.');
+    }
+    return {};
+}
+
+const HOOK_EVENTS: { event: string; matcher?: string }[] = [
+    { event: 'SessionStart' },
+    { event: 'UserPromptSubmit' },
+    { event: 'PreToolUse', matcher: 'Edit|Write|NotebookEdit|Bash|PowerShell' }
+];
+
+function hookGroup(matcher?: string) {
+    return {
+        ...(matcher ? { matcher } : {}),
+        hooks: [{
+            type: 'command',
+            command: 'node',
+            args: ['${CLAUDE_PROJECT_DIR}/.missionport/' + HOOK_FILE],
+            timeout: 15,
+            // Without this, Claude Code carries on when the hook crashes or Node is missing.
+            onFailure: 'block'
+        }]
+    };
+}
+
+/** Puts current hooks into .claude/settings.json content, replacing older MissionPort ones and keeping the rest. */
 export function addHook(settings: any): any {
     const next = JSON.parse(JSON.stringify(settings ?? {}));
     next.hooks = next.hooks ?? {};
-    for (const event of ['SessionStart', 'UserPromptSubmit']) {
-        const groups: any[] = next.hooks[event] ?? [];
-        if (!JSON.stringify(groups).includes(HOOK_FILE)) {
-            groups.push({
-                hooks: [{
-                    type: 'command',
-                    command: 'node',
-                    args: ['${CLAUDE_PROJECT_DIR}/.missionport/' + HOOK_FILE],
-                    timeout: 15
-                }]
-            });
-        }
-        next.hooks[event] = groups;
+    for (const { event, matcher } of HOOK_EVENTS) {
+        const others = (next.hooks[event] ?? [])
+            .map((g: any) => ({ ...g, hooks: (g.hooks ?? []).filter((h: any) => !JSON.stringify(h).includes(HOOK_FILE)) }))
+            .filter((g: any) => g.hooks.length);
+        next.hooks[event] = [...others, hookGroup(matcher)];
     }
     return next;
 }
 
+function readSettings(root: string, name: string): any {
+    const file = path.join(root, '.claude', name);
+    if (!fs.existsSync(file)) { return {}; }
+    try { return JSON.parse(normalize(fs.readFileSync(file, 'utf8'))) ?? {}; }
+    catch { throw new Error(`.claude/${name} is not valid JSON. Fix it first; nothing was changed.`); }
+}
+
 export function connectClaude(root: string): void {
-    const file = path.join(root, '.claude', 'settings.json');
-    let settings = {};
-    if (fs.existsSync(file)) {
-        try { settings = JSON.parse(normalize(fs.readFileSync(file, 'utf8'))); }
-        catch { throw new Error('.claude/settings.json is not valid JSON. Fix it first; nothing was changed.'); }
-    }
-    const updated = JSON.stringify(addHook(settings), null, 2) + '\n';
+    const updated = JSON.stringify(addHook(readSettings(root, 'settings.json')), null, 2) + '\n';
     fs.copyFileSync(__filename, path.join(missionDir(root), HOOK_FILE));
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, updated);
+    fs.mkdirSync(path.join(root, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(root, '.claude', 'settings.json'), updated);
+}
+
+/** Why Claude Code isn't protected in a project that was connected, or undefined if all is well. */
+export function connectionProblem(root: string): string | undefined {
+    try {
+        const settings = readSettings(root, 'settings.json');
+        const script = path.join(missionDir(root), HOOK_FILE);
+        const connected = JSON.stringify(settings.hooks ?? {}).includes(HOOK_FILE);
+        if (!connected && !fs.existsSync(script)) { return undefined; }
+        if (settings.disableAllHooks || readSettings(root, 'settings.local.json').disableAllHooks) { return 'hooks are turned off in Claude Code settings'; }
+        for (const { event, matcher } of HOOK_EVENTS) {
+            const wanted = JSON.stringify(hookGroup(matcher));
+            if (!(settings.hooks?.[event] ?? []).some((g: any) => JSON.stringify(g) === wanted)) { return `the ${event} hook is missing or out of date`; }
+        }
+        if (!fs.existsSync(script) || hash(fs.readFileSync(script, 'latin1')) !== hash(fs.readFileSync(__filename, 'latin1'))) {
+            return 'the hook script is missing or out of date';
+        }
+        return undefined;
+    } catch (e) { return (e as Error).message; }
 }
 
 if (require.main === module) {
-    const input = JSON.parse(fs.readFileSync(0, 'utf8'));
-    const root = process.env.CLAUDE_PROJECT_DIR || input.cwd || process.cwd();
-    process.stdout.write(JSON.stringify(runHook(root, input.hook_event_name, input.session_id)));
+    try {
+        const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+        const root = process.env.CLAUDE_PROJECT_DIR || input.cwd || process.cwd();
+        const out = input.hook_event_name === 'PreToolUse'
+            ? guard(input.tool_name, input.tool_input)
+            : runHook(root, input.hook_event_name, input.session_id);
+        process.stdout.write(JSON.stringify(out));
+    } catch (e) {
+        // Exit code 2 blocks the prompt or tool call, on every Claude Code version.
+        process.stderr.write(`MissionPort BLOCKED: its check crashed (${(e as Error).message}).`);
+        process.exitCode = 2;
+    }
 }

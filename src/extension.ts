@@ -5,20 +5,31 @@ function root(): string | undefined {
     return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 }
 
-interface State { files: core.MissionFile[]; active?: core.MissionFile; error?: string }
+interface State { files: core.MissionFile[]; active?: core.MissionFile; error?: string; connection?: string }
+
+const KEY = 'missionport.reviewKey';
+let secrets: vscode.SecretStorage;
+let publicKey: string | undefined;
 
 function load(): State {
     const r = root();
     if (!r) { return { files: [] }; }
     try {
-        const files = core.loadMissions(r);
-        return { files, active: core.findActive(files, core.readSession(r)) };
+        // '' means no key yet, so nothing can count as reviewed.
+        const files = core.loadMissions(r, publicKey ?? '');
+        let connection = core.connectionProblem(r);
+        if (!connection && publicKey && core.readPublicKey() !== publicKey) { connection = 'the review key on disk was changed; run Mark Reviewed to restore it'; }
+        return { files, active: core.findActive(files, core.readSession(r)), connection };
     } catch (e) {
         return { files: [], error: (e as Error).message };
     }
 }
 
-export function activate(context: vscode.ExtensionContext) {
+export async function activate(context: vscode.ExtensionContext) {
+    secrets = context.secrets;
+    const saved = await secrets.get(KEY);
+    publicKey = saved ? core.publicKeyOf(saved) : undefined;
+
     const provider = new MissionPortProvider();
     const bar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
     bar.command = 'missionport.setActive';
@@ -56,11 +67,14 @@ export function activate(context: vscode.ExtensionContext) {
 }
 
 function updateStatusBar(bar: vscode.StatusBarItem) {
-    const { files, active, error } = load();
+    const { files, active, error, connection } = load();
     bar.backgroundColor = undefined;
     if (error) {
         bar.text = '$(error) MissionPort: settings error';
         bar.tooltip = error;
+    } else if (files.length && connection) {
+        bar.text = '$(error) MissionPort: Claude Code not protected';
+        bar.tooltip = `${connection}.`;
     } else if (!files.length) {
         bar.text = '$(rocket) MissionPort: No context';
         bar.tooltip = 'Add .md files to the .missionport/ folder';
@@ -72,7 +86,8 @@ function updateStatusBar(bar: vscode.StatusBarItem) {
         bar.text = `$(${icon}) MissionPort: ${active.name}${active.status === 'ready' ? '' : ` (${active.status})`}`;
         bar.tooltip = `${active.reason}. Click to change the active project.`;
     }
-    if (error || active?.status === 'blocked') {
+    bar.command = connection && files.length ? 'missionport.connectClaude' : 'missionport.setActive';
+    if (error || (files.length && connection) || active?.status === 'blocked') {
         bar.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
     } else if (active?.status === 'warning') {
         bar.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
@@ -146,14 +161,20 @@ async function markReviewed(item?: MissionItem) {
         { modal: true, detail: `${changes}Only do this if you checked the rules still hold. Agents will treat them as current until a watched file changes.` },
         'I checked it');
     if (!ok) { return; }
-    core.saveReview(root()!, file.name, review);
+    let key = await secrets.get(KEY);
+    if (!key) {
+        key = core.createKey();
+        await secrets.store(KEY, key);
+    }
+    core.saveReview(root()!, file.name, review, key);
+    publicKey = core.publicKeyOf(key);
 }
 
 async function connectClaude() {
     const { root: r } = requireFiles();
     const ok = await vscode.window.showInformationMessage(
         'Connect MissionPort to Claude Code in this project?',
-        { modal: true, detail: `This adds two hooks to .claude/settings.json and a script at .missionport/${core.HOOK_FILE}. While the active file is blocked, Claude Code will refuse prompts in this project. Node.js must be installed.` },
+        { modal: true, detail: `This adds three hooks to .claude/settings.json and a script at .missionport/${core.HOOK_FILE}. While the active file is blocked, Claude Code will refuse prompts in this project. It also stops Claude Code from editing its own approvals. Node.js must be installed.` },
         'Connect');
     if (!ok) { return; }
     core.connectClaude(r);
