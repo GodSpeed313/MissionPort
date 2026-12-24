@@ -43,7 +43,7 @@ MissionPort reads structured context files from a `.missionport/` folder in your
 
 ---
 
-## Current State: v0.2.0
+## Current State: v0.2.1
 
 NotebookLM is still a manual step: export what matters as Markdown and put it in `.missionport/`. MissionPort then checks each file and controls what reaches your agent.
 
@@ -66,8 +66,9 @@ NotebookLM is still a manual step: export what matters as Markdown and put it in
 - Blocking stops new prompts in Claude Code until the file is fixed. It cannot interrupt a task already running, and for clipboard use it only stops the copy.
 - The RESOLUTION TRACE rule is an instruction to the agent. MissionPort does not detect or enforce it.
 - Only changes inside the project folder are seen. A decision made in NotebookLM or in your head doesn't count until it is written into a watched file.
-- **An agent could approve itself.** Reviews are saved in `.missionport/_reviews.json`, an ordinary project file. An agent with write access could edit it. A fix is planned.
-- **A crash probably lets prompts through.** If the hook fails or Node.js is missing, Claude Code is expected to continue. A fix is planned.
+- **Self-approval is much harder, not impossible.** Reviews are signed with a key VS Code keeps in its secret storage, so an edited review doesn't count. Claude Code's editing tools can't touch the review files, and it must ask before changing its own settings. A program running as you could still remove MissionPort. If the hooks, script or key change, the status bar says "Claude Code not protected".
+- **Failing closed needs Claude Code 2.1.295 or later.** From that version, a missing script or missing Node.js blocks the prompt. Older versions carry on.
+- Reviews belong to one computer. On another machine, run `Mark Reviewed` again.
 - A block names the files that changed, not what changed inside them.
 - `Mark Reviewed` trusts you. It cannot tell whether you read the file.
 - Context for Claude Code must stay under 9,500 characters per project. Longer files are blocked, not cut.

@@ -4,6 +4,9 @@ const fs = require('fs'), os = require('os'), path = require('path');
 const { execFileSync } = require('child_process');
 const core = require('../out/core.js');
 
+// Keep the test key out of the real home folder.
+process.env.HOME = process.env.USERPROFILE = fs.mkdtempSync(path.join(os.tmpdir(), 'mp-home-'));
+const KEY = core.createKey();
 const NOW = new Date(2026, 11, 22, 19, 0);
 const body = (rule = '- Human review (@priority: critical)') =>
     `WHY\n  intent\nWHAT\n  - rule\nBOUNDARIES\n  - goal\nPRECEDENCE\n  ${rule}\n`;
@@ -19,7 +22,7 @@ let n = 0;
 const sid = () => `test-${process.pid}-${++n}`;
 
 const write = (root, f, c) => { fs.mkdirSync(path.dirname(path.join(root, f)), { recursive: true }); fs.writeFileSync(path.join(root, f), c); };
-const review = (root, ...names) => names.forEach(x => core.saveReview(root, x, core.captureReview(root, x, NOW)));
+const review = (root, ...names) => names.forEach(x => core.saveReview(root, x, core.captureReview(root, x, NOW), KEY));
 const first = root => core.loadMissions(root)[0];
 
 test('unreviewed critical rules block, informational ones warn', () => {
@@ -29,7 +32,7 @@ test('unreviewed critical rules block, informational ones warn', () => {
 test('a review never expires while nothing changes', () => {
     const root = project({ 'a.md': body() });
     write(root, 'docs/x.md', 'one');
-    core.saveReview(root, 'a', core.captureReview(root, 'a', new Date(2020, 0, 1)));
+    core.saveReview(root, 'a', core.captureReview(root, 'a', new Date(2020, 0, 1)), KEY);
     fs.utimesSync(path.join(root, 'docs/x.md'), new Date(), new Date());
     assert.equal(first(root).status, 'ready');
     assert.equal(core.runHook(root, 'UserPromptSubmit', sid(), new Date(2040, 0, 1)).decision, undefined);
@@ -119,6 +122,8 @@ test('connecting keeps existing settings, is repeatable, and the hook runs', () 
     assert.equal(s.model, 'x');
     assert.equal(s.hooks.SessionStart.length, 2);
     assert.equal(s.hooks.UserPromptSubmit.length, 1);
+    assert.equal(s.hooks.PreToolUse.length, 1);
+    assert.equal(core.connectionProblem(root), undefined);
     const h = s.hooks.SessionStart[1].hooks[0];
     const out = JSON.parse(execFileSync(h.command, h.args.map(a => a.replace('${CLAUDE_PROJECT_DIR}', root)), { input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: sid() }), env: { ...process.env, CLAUDE_PROJECT_DIR: root } }));
     assert.match(ctx(out), /MISSIONPORT CONTEXT/);
@@ -145,4 +150,48 @@ test('a session is stopped when rules change, then gets the new ones after revie
     write(root, '.missionport/a.md', body() + '  - NEWRULE\n');
     review(root, 'a');
     assert.match(ctx(prompt()), /NEWRULE/);
+});
+test('a review the agent writes itself does not count', () => {
+    const root = project({ 'a.md': body() });
+    const file = path.join(root, '.missionport', '_reviews.json');
+    const forged = core.captureReview(root, 'a', NOW);
+    fs.writeFileSync(file, JSON.stringify({ a: forged }));
+    assert.equal(first(root).status, 'blocked');
+    review(root, 'a');
+    const real = JSON.parse(fs.readFileSync(file, 'utf8')).a;
+    write(root, 'docs/x.md', 'changed');
+    fs.writeFileSync(file, JSON.stringify({ a: { ...core.captureReview(root, 'a', NOW), signature: real.signature } }));
+    assert.equal(first(root).status, 'blocked');
+    assert.match(first(root).reason, /not made by Mark Reviewed/);
+    fs.writeFileSync(file, JSON.stringify({ a: { ...forged, signature: 'junk' } }));
+    assert.equal(first(root).status, 'blocked');
+});
+test('the guard protects approval files and leaves other work alone', () => {
+    const d = (tool, input) => core.guard(tool, input).hookSpecificOutput?.permissionDecision;
+    assert.equal(d('Write', { file_path: 'C:\\p\\.missionport\\_reviews.json' }), 'deny');
+    assert.equal(d('Edit', { file_path: '/p/.missionport/claude-hook.cjs' }), 'deny');
+    assert.equal(d('Edit', { file_path: '/p/.claude/settings.local.json' }), 'ask');
+    assert.equal(d('Bash', { command: 'echo {} > .missionport/_reviews.json' }), 'ask');
+    assert.equal(d('PowerShell', { command: 'del .claude\\settings.json' }), 'ask');
+    for (const [t, i] of [['Write', { file_path: '/p/docs/a.md' }], ['Edit', { file_path: '/p/.missionport/a.md' }], ['Bash', { command: 'npm test' }]]) { assert.equal(d(t, i), undefined); }
+});
+test('older hooks are upgraded, and a broken connection is noticed', () => {
+    const root = project({ 'a.md': body() });
+    assert.equal(core.connectionProblem(root), undefined);
+    const old = { hooks: [{ type: 'command', command: 'node', args: ['${CLAUDE_PROJECT_DIR}/.missionport/claude-hook.cjs'], timeout: 15 }] };
+    write(root, '.claude/settings.json', JSON.stringify({ hooks: { SessionStart: [old], UserPromptSubmit: [old] } }));
+    assert.match(core.connectionProblem(root), /out of date/);
+    core.connectClaude(root);
+    const s = JSON.parse(fs.readFileSync(path.join(root, '.claude/settings.json'), 'utf8'));
+    assert.deepEqual(s.hooks.UserPromptSubmit.map(g => g.hooks[0].onFailure), ['block']);
+    assert.equal(core.connectionProblem(root), undefined);
+    fs.appendFileSync(path.join(root, '.missionport/claude-hook.cjs'), '//');
+    assert.match(core.connectionProblem(root), /script/);
+    write(root, '.claude/settings.local.json', '{"disableAllHooks":true}');
+    assert.match(core.connectionProblem(root), /turned off/);
+});
+test('a crash inside the hook blocks', () => {
+    const r = require('child_process').spawnSync('node', [path.join(__dirname, '../out/core.js')], { input: 'not json' });
+    assert.equal(r.status, 2);
+    assert.match(r.stderr.toString(), /MissionPort BLOCKED/);
 });

@@ -2,7 +2,7 @@
   "name": "missionport",
   "displayName": "MissionPort",
   "description": "Give AI coding agents your project rules at session start, and block critical rules that are out of date",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "publisher": "godspeed313",
   "engines": {
     "vscode": "^1.90.0"
