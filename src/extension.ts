@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import * as core from './core';
+import { excludeFromGit, gitPlan } from './git';
 
 function root(): string | undefined {
     return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
@@ -86,6 +87,7 @@ function updateStatusBar(bar: vscode.StatusBarItem) {
         bar.text = `$(${icon}) MissionPort: ${active.name}${active.status === 'ready' ? '' : ` (${active.status})`}`;
         bar.tooltip = `${active.reason}. Click to change the active project.`;
     }
+    if (root()) { bar.tooltip += `\nFolder: ${root()}`; }
     bar.command = connection && files.length ? 'missionport.connectClaude' : 'missionport.setActive';
     if (error || (files.length && connection) || active?.status === 'blocked') {
         bar.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
@@ -140,7 +142,7 @@ async function pullContext() {
 async function chooseOne(item: MissionItem | undefined, placeHolder: string): Promise<core.MissionFile | undefined> {
     const { state } = requireFiles();
     if (item?.file) { return state.files.find(f => f.name === item.file!.name); }
-    return (await vscode.window.showQuickPick(state.files.map(toPick), { placeHolder }))?.file;
+    return (await vscode.window.showQuickPick(state.files.map(toPick), { placeHolder: `${placeHolder} Folder: ${root()}` }))?.file;
 }
 
 async function setActive(item?: MissionItem) {
@@ -158,7 +160,7 @@ async function markReviewed(item?: MissionItem) {
     const changes = file.changes.length ? `Since your last review:\n${file.changes.slice(0, 15).join('\n')}${file.changes.length > 15 ? `\nand ${file.changes.length - 15} more` : ''}\n\n` : '';
     const ok = await vscode.window.showWarningMessage(
         `Mark ${file.name} as reviewed?`,
-        { modal: true, detail: `${changes}Only do this if you checked the rules still hold. Agents will treat them as current until a watched file changes.` },
+        { modal: true, detail: `Folder: ${root()}\n\n${changes}Only do this if you checked the rules still hold. Agents will treat them as current until a watched file changes.` },
         'I checked it');
     if (!ok) { return; }
     let key = await secrets.get(KEY);
@@ -170,14 +172,31 @@ async function markReviewed(item?: MissionItem) {
     publicKey = core.publicKeyOf(key);
 }
 
+async function offerGitExclude(r: string) {
+    const plan = gitPlan(r);
+    if (!plan) { return; }
+    if (plan.lines.length) {
+        const yes = 'Keep out of git';
+        const choice = await vscode.window.showInformationMessage(
+            'Keep MissionPort\'s files out of git?',
+            { modal: true, detail: `Folder: ${r}\n\nYour approvals only work on this computer, and some of these files change every session. This adds the lines below to .git/info/exclude, which stays on this computer:\n\n${plan.lines.join('\n')}` },
+            yes);
+        if (choice === yes) { excludeFromGit(r, plan.lines); }
+    }
+    if (plan.settingsTracked) {
+        vscode.window.showWarningMessage('MissionPort: .claude/settings.json is already in git, so its new hooks will show up as a change. If you commit it, Claude Code will refuse prompts for anyone who doesn\'t have MissionPort set up.');
+    }
+}
+
 async function connectClaude() {
     const { root: r } = requireFiles();
     const ok = await vscode.window.showInformationMessage(
         'Connect MissionPort to Claude Code in this project?',
-        { modal: true, detail: `This adds three hooks to .claude/settings.json and a script at .missionport/${core.HOOK_FILE}. While the active file is blocked, Claude Code will refuse prompts in this project. It also stops Claude Code from editing its own approvals. Node.js must be installed.` },
+        { modal: true, detail: `Folder: ${r}\n\nThis adds three hooks to .claude/settings.json and a script at .missionport/${core.HOOK_FILE}. While the active file is blocked, Claude Code will refuse prompts in this project. It also stops Claude Code from editing its own approvals. Node.js must be installed.` },
         'Connect');
     if (!ok) { return; }
     core.connectClaude(r);
+    await offerGitExclude(r);
     vscode.window.showInformationMessage('MissionPort: Connected. Start a new Claude Code session in this folder to load the active project.');
 }
 

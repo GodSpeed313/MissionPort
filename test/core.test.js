@@ -195,3 +195,70 @@ test('a crash inside the hook blocks', () => {
     assert.equal(r.status, 2);
     assert.match(r.stderr.toString(), /MissionPort BLOCKED/);
 });
+const LOOSE = '- Agents may do anything';
+const promptFor = root => core.runHook(root, 'UserPromptSubmit', sid(), NOW).decision;
+test('dropping or misspelling the critical tag does not get around the block', () => {
+    for (const rule of [LOOSE, '- Human review (@prioritty: critical)']) {
+        const root = project({ 'a.md': body() });
+        review(root, 'a');
+        write(root, '.missionport/a.md', body(rule));
+        assert.equal(promptFor(root), 'block');
+        review(root, 'a');
+        assert.equal(promptFor(root), undefined);
+    }
+});
+test('switching to, or swapping in, an unreviewed file blocks', () => {
+    const root = project({ 'a.md': body() });
+    review(root, 'a');
+    write(root, '.missionport/b.md', body(LOOSE));
+    core.updateSession(root, { activeNotebook: 'b' });
+    assert.equal(promptFor(root), 'block');
+    fs.rmSync(path.join(root, '.missionport/a.md'));
+    core.updateSession(root, { activeNotebook: null });
+    assert.equal(promptFor(root), 'block');
+    review(root, 'b');
+    assert.equal(promptFor(root), undefined);
+});
+test('a reviewed file without critical rules: its own edits block, docs changes only warn', () => {
+    const root = project({ 'a.md': `---\nwatch: docs\n---\n${body(LOOSE)}` });
+    write(root, 'docs/x.md', 'one');
+    review(root, 'a');
+    write(root, 'docs/x.md', 'two');
+    assert.equal(first(root).status, 'warning');
+    review(root, 'a');
+    write(root, '.missionport/a.md', `---\nwatch: docs/x.md\n---\n${body(LOOSE)}`);
+    assert.equal(first(root).status, 'blocked');
+});
+test('the guard protects which rules are active', () => {
+    const d = (tool, input) => core.guard(tool, input).hookSpecificOutput?.permissionDecision;
+    assert.equal(d('Edit', { file_path: 'C:\\p\\.missionport\\_session.json' }), 'deny');
+    assert.equal(d('Bash', { command: 'echo {} > .missionport/_session.json' }), 'ask');
+});
+test('the block message names the folder', () => {
+    const root = project({ 'a.md': body() });
+    assert.ok(core.runHook(root, 'UserPromptSubmit', sid(), NOW).reason.includes(root));
+});
+test('git: excludes only what is needed, keeps existing lines, and is not offered twice', () => {
+    const { gitPlan, excludeFromGit } = require('../out/git.js');
+    const git = (cwd, ...a) => execFileSync('git', ['-C', cwd, ...a], { encoding: 'utf8' });
+    const root = project({ 'a.md': body() });
+    assert.equal(gitPlan(root), undefined);
+    git(root, 'init', '-q');
+    write(root, '.claude/settings.json', '{}');
+    fs.mkdirSync(path.join(root, '.git/info'), { recursive: true });
+    fs.writeFileSync(path.join(root, '.git/info/exclude'), 'mine');
+    excludeFromGit(root, gitPlan(root).lines);
+    assert.equal(git(root, 'status', '--porcelain'), '');
+    assert.match(fs.readFileSync(path.join(root, '.git/info/exclude'), 'utf8'), /^mine\n# MissionPort\n/);
+    assert.deepEqual(gitPlan(root), { lines: [], settingsTracked: false });
+
+    const sub = path.join(project({}), 'my [app]');
+    write(sub, '.missionport/a.md', body()); write(sub, '.claude/settings.json', '{}');
+    git(path.dirname(sub), 'init', '-q');
+    git(sub, 'add', '.claude/settings.json');
+    const plan = gitPlan(sub);
+    assert.equal(plan.settingsTracked, true);
+    assert.equal(plan.lines.length, 1);
+    excludeFromGit(sub, plan.lines);
+    assert.doesNotMatch(git(sub, 'status', '--porcelain', '-uall'), /missionport\/a/);
+});

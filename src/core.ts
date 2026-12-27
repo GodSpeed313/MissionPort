@@ -67,12 +67,13 @@ function hash(data: string): string {
     return crypto.createHash('sha256').update(data.replace(/\r\n/g, '\n'), 'latin1').digest('hex').slice(0, 16);
 }
 
-function parse(raw: string): { body: string; watch?: string[] } {
+function parse(raw: string): { body: string; watch?: string[]; self: string } {
     const text = normalize(raw);
     const fm = FRONTMATTER.exec(text);
     const line = fm && /^watch:[ \t]*(.*)$/m.exec(fm[1]);
     const watch = line ? line[1].replace(/^\[|\]$/g, '').split(',').map(w => w.trim().replace(/^["']|["']$/g, '')).filter(Boolean) : undefined;
-    return { body: (fm ? text.slice(fm[0].length) : text).trim(), watch };
+    const body = (fm ? text.slice(fm[0].length) : text).trim();
+    return { body, watch, self: hash(Buffer.from(fm ? text.trim() : body).toString('latin1')) };
 }
 
 /** Hashes every watched file. Throws if a path named in `watch:` is missing or outside the project. */
@@ -134,22 +135,31 @@ function isSigned(name: string, r: Review, publicKey?: string): boolean {
     catch { return false; }
 }
 
-export function evaluate(root: string, name: string, filePath: string, raw: string, saved?: Review, publicKey = readPublicKey()): MissionFile {
-    const { body, watch } = parse(raw);
+/**
+ * `reviewing` means someone has reviewed a rules file in this project. From then on, a rules file
+ * that is changed, swapped or unreviewed blocks even without `@priority: critical`. Otherwise,
+ * deleting that tag would be a way around the block.
+ */
+export function evaluate(root: string, name: string, filePath: string, raw: string, saved?: Review, publicKey = readPublicKey(), reviewing = !!saved): MissionFile {
+    const { body, watch, self } = parse(raw);
     const critical = /@priority\s*:?\s*critical/i.test(body);
     const missingLayers = findMissingLayers(body);
     const review = saved && isSigned(name, saved, publicKey) ? saved : undefined;
     let changes: string[] = [];
     let problem = '';
     let watched = 0;
+    let mustBlock = critical || (reviewing && !review);
     if (!review) {
         problem = saved ? 'its saved review was not made by Mark Reviewed on this computer' : 'not reviewed yet';
     } else {
+        if (review.self !== self) { mustBlock = true; }
         try {
             const now = snapshot(root, watch);
             watched = Object.keys(now).length;
             changes = compare(review.files, now);
-            if (review.self !== hash(Buffer.from(body).toString('latin1'))) { changes.unshift(`${name}.md itself changed`); }
+            if (review.self !== self) {
+                changes.unshift(`${name}.md itself changed`);
+            }
             if (changes.length) {
                 const more = changes.length > 3 ? ` and ${changes.length - 3} more` : '';
                 problem = `since your last review, ${changes.slice(0, 3).join(', ')}${more}`;
@@ -163,7 +173,7 @@ export function evaluate(root: string, name: string, filePath: string, raw: stri
         status = 'blocked';
         reason = `missing or empty layer: ${missingLayers.join(', ')}`;
     } else if (problem) {
-        status = critical ? 'blocked' : 'warning';
+        status = mustBlock ? 'blocked' : 'warning';
         reason = problem;
     }
     return { name, filePath, body, reviewed: review?.reviewed, changes, critical, missingLayers, status, reason };
@@ -189,8 +199,8 @@ export function readReviews(root: string): Record<string, Review> { return readJ
 
 /** Captures what is about to be reviewed. Save it only once the person confirms. */
 export function captureReview(root: string, name: string, now = new Date()): Review {
-    const { body, watch } = parse(fs.readFileSync(path.join(missionDir(root), `${name}.md`), 'utf8'));
-    return { reviewed: today(now), self: hash(Buffer.from(body).toString('latin1')), files: snapshot(root, watch) };
+    const { watch, self } = parse(fs.readFileSync(path.join(missionDir(root), `${name}.md`), 'utf8'));
+    return { reviewed: today(now), self, files: snapshot(root, watch) };
 }
 
 export function saveReview(root: string, name: string, review: Review, privateKey: string): void {
@@ -213,7 +223,7 @@ export function loadMissions(root: string, publicKey = readPublicKey()): Mission
     return fs.readdirSync(dir).filter(f => f.endsWith('.md')).sort().map(f => {
         const p = path.join(dir, f);
         const name = path.basename(f, '.md');
-        return evaluate(root, name, p, fs.readFileSync(p, 'utf8'), reviews[name], publicKey);
+        return evaluate(root, name, p, fs.readFileSync(p, 'utf8'), reviews[name], publicKey, Object.keys(reviews).length > 0);
     });
 }
 
@@ -286,7 +296,7 @@ function receipt(sessionId: string): string {
 export function runHook(root: string, event: string, sessionId: string, now = new Date()): HookOutput {
     const d = prepare(root, now);
     if (!d.ok) {
-        const message = `MissionPort BLOCKED: ${d.why}. Check the file in VS Code and run Mark Reviewed, then send your prompt again.`;
+        const message = `MissionPort BLOCKED: ${d.why}. Open ${root} in VS Code, check the file and run Mark Reviewed, then send your prompt again.`;
         if (event === 'UserPromptSubmit') { return { decision: 'block', reason: message }; }
         return {
             systemMessage: message,
@@ -321,10 +331,13 @@ export function guard(tool: string, input: any): HookOutput {
     if (/(^|\/)\.missionport\/(_reviews\.json|claude-hook\.cjs|review-key\.pub)$/i.test(file)) {
         return decide('deny', 'MissionPort: only a person can approve rules, using Mark Reviewed in VS Code. Agents may not edit this file.');
     }
+    if (/(^|\/)\.missionport\/_session\.json$/i.test(file)) {
+        return decide('deny', 'MissionPort: only a person can change which rules are active, using Set Active Project in VS Code. Agents may not edit this file.');
+    }
     if (/(^|\/)\.claude\/settings(\.local)?\.json$/i.test(file)) {
         return decide('ask', 'MissionPort: this file controls the hooks that check your rules. Approve only if you expected this change.');
     }
-    if (/^(Bash|PowerShell)$/.test(tool) && /_reviews\.json|claude-hook\.cjs|review-key\.pub|\.claude[\\/]+settings/i.test(String(input?.command ?? ''))) {
+    if (/^(Bash|PowerShell)$/.test(tool) && /_reviews\.json|_session\.json|claude-hook\.cjs|review-key\.pub|\.claude[\\/]+settings/i.test(String(input?.command ?? ''))) {
         return decide('ask', 'MissionPort: this command mentions the files that check your rules. Approve only if you expected it.');
     }
     return {};

@@ -43,21 +43,23 @@ MissionPort reads structured context files from a `.missionport/` folder in your
 
 ---
 
-## Current State: v0.2.1
+## Current State: v0.2.2
 
 NotebookLM is still a manual step: export what matters as Markdown and put it in `.missionport/`. MissionPort then checks each file and controls what reaches your agent.
 
 | File state | What happens |
 | --- | --- |
 | Reviewed, nothing changed since, all four layers present | Delivered |
-| Never reviewed, or something changed since, no critical rules | Delivered with a warning |
+| No critical rules, and never reviewed or a watched file changed | Delivered with a warning |
 | Never reviewed, or something changed since, contains `@priority: critical` | **Blocked. There is no override.** |
+| The rules file itself changed since its review, with or without the tag | **Blocked** |
+| Never reviewed, in a project where another rules file has been | **Blocked** |
 | Any layer missing or empty | **Blocked** |
 
 **Commands**
 
 - `Set Active Project`: choose the one project Claude Code receives
-- `Connect Claude Code`: load the active project at session start, and refuse prompts while it is blocked
+- `Connect Claude Code`: load the active project at session start, and refuse prompts while it is blocked. It also offers to keep MissionPort's files out of git
 - `Pull Mission Context`: copy one or more projects to the clipboard, for Claude.ai and other chats
 - `Mark Reviewed`: record that you checked the rules, and what the project looked like when you did
 
