@@ -262,3 +262,52 @@ test('git: excludes only what is needed, keeps existing lines, and is not offere
     excludeFromGit(sub, plan.lines);
     assert.doesNotMatch(git(sub, 'status', '--porcelain', '-uall'), /missionport\/a/);
 });
+const logOf = root => fs.readFileSync(path.join(root, '.missionport/_blocks.csv'), 'utf8');
+test('each refused prompt is logged, and nothing else is', () => {
+    const root = project({ 'a.md': body() });
+    write(root, 'docs/x.md', 'one');
+    core.runHook(root, 'SessionStart', sid(), NOW);
+    assert.equal(fs.existsSync(path.join(root, '.missionport/_blocks.csv')), false);
+    assert.equal(promptFor(root), 'block');
+    assert.equal(logOf(root), 'date,time,project,reason,caught or annoying,note\n2026-12-22,19:00,"a","a: not reviewed yet",,\n');
+    review(root, 'a');
+    assert.equal(promptFor(root), undefined);
+    write(root, 'docs/x.md', 'two'); write(root, 'docs/y.md', 'new');
+    assert.equal(promptFor(root), 'block');
+    const lines = logOf(root).trim().split('\n');
+    assert.equal(lines.length, 3);
+    assert.match(lines[2], /"a: since your last review, docs\/x\.md changed, docs\/y\.md was added",,$/);
+});
+test('the log keeps what a person typed, even without a final line break', () => {
+    const root = project({ 'a.md': body() });
+    promptFor(root);
+    const mine = logOf(root).trimEnd().replace(/,,$/, ',caught,real one');
+    write(root, '.missionport/_blocks.csv', mine);
+    promptFor(root);
+    assert.ok(logOf(root).startsWith(mine + '\n2026-12-22,'));
+});
+test('a log that cannot be written never lifts the block', () => {
+    const root = project({ 'a.md': body() });
+    fs.mkdirSync(path.join(root, '.missionport/_blocks.csv'));
+    const out = core.runHook(root, 'UserPromptSubmit', sid(), NOW);
+    assert.equal(out.decision, 'block');
+    assert.match(out.reason, /could not be saved/);
+});
+test('the installed hook logs a real refused prompt without its text', () => {
+    const root = project({ 'a.md': body() });
+    core.connectClaude(root);
+    const run = input => require('child_process').spawnSync('node', [path.join(root, '.missionport/claude-hook.cjs')], { input: JSON.stringify(input), env: { ...process.env, CLAUDE_PROJECT_DIR: root } });
+    const r = run({ hook_event_name: 'UserPromptSubmit', session_id: sid(), prompt: 'PRIVATEWORDS' });
+    assert.equal(JSON.parse(r.stdout).decision, 'block');
+    assert.match(logOf(root), /not reviewed yet/);
+    assert.doesNotMatch(logOf(root), /PRIVATEWORDS/);
+    // No session id makes the check crash once the rules are ready.
+    review(root, 'a');
+    assert.equal(run({ hook_event_name: 'UserPromptSubmit' }).status, 2);
+    assert.match(logOf(root), /its check crashed/);
+});
+test('the guard keeps agents from rating their own blocks', () => {
+    const d = (tool, input) => core.guard(tool, input).hookSpecificOutput?.permissionDecision;
+    assert.equal(d('Edit', { file_path: 'C:\\p\\.missionport\\_blocks.csv' }), 'deny');
+    assert.equal(d('Bash', { command: 'rm .missionport/_blocks.csv' }), 'ask');
+});
