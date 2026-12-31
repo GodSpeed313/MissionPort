@@ -43,7 +43,7 @@ MissionPort reads structured context files from a `.missionport/` folder in your
 
 ---
 
-## Current State: v0.2.2
+## Current State: v0.2.3
 
 NotebookLM is still a manual step: export what matters as Markdown and put it in `.missionport/`. MissionPort then checks each file and controls what reaches your agent.
 
@@ -62,6 +62,10 @@ NotebookLM is still a manual step: export what matters as Markdown and put it in
 - `Connect Claude Code`: load the active project at session start, and refuse prompts while it is blocked. It also offers to keep MissionPort's files out of git
 - `Pull Mission Context`: copy one or more projects to the clipboard, for Claude.ai and other chats
 - `Mark Reviewed`: record that you checked the rules, and what the project looked like when you did
+
+**Block log**
+
+Each time Claude Code has a prompt refused, MissionPort adds a line to `.missionport/_blocks.csv` with the date, time, project and reason. It never saves what the prompt said. Open the file and fill in the last two columns yourself: whether the block caught something or was just annoying, and a note. Sending a prompt again while it is still blocked adds another line. Blocked clipboard copies are not logged.
 
 **Known limits**
 
@@ -110,6 +114,7 @@ PRECEDENCE (@priority: critical)
   creative-os.md      <- North Star declaration + violation types
   melody-maestro.md   <- Active governance rules + dogfood context
   _reviews.json       <- What the project looked like at each review
+  _blocks.csv         <- Every refused prompt, for you to rate
   _session.json       <- Active notebook, injection timestamp, agent target
 ```
 

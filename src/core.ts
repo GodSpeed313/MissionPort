@@ -260,7 +260,7 @@ export interface HookOutput {
     hookSpecificOutput?: { hookEventName: string; additionalContext?: string; permissionDecision?: 'deny' | 'ask'; permissionDecisionReason?: string };
 }
 
-type Delivery = { ok: true; file: MissionFile; block: string } | { ok: false; why: string };
+type Delivery = { ok: true; file: MissionFile; block: string } | { ok: false; why: string; project?: string };
 
 function prepare(root: string, now: Date): Delivery {
     try {
@@ -273,10 +273,10 @@ function prepare(root: string, now: Date): Delivery {
                 ? `active project "${session.activeNotebook}" has no file in .missionport/`
                 : 'no active project is set' };
         }
-        if (file.status === 'blocked') { return { ok: false, why: `${file.name}: ${file.reason}` }; }
+        if (file.status === 'blocked') { return { ok: false, why: `${file.name}: ${file.reason}`, project: file.name }; }
         const block = buildBlock([file], now);
         if (block.length > MAX_HOOK_CHARS) {
-            return { ok: false, why: `${file.name} is too long (${block.length} characters, limit ${MAX_HOOK_CHARS})` };
+            return { ok: false, why: `${file.name} is too long (${block.length} characters, limit ${MAX_HOOK_CHARS})`, project: file.name };
         }
         return { ok: true, file, block };
     } catch (e) {
@@ -289,6 +289,26 @@ function receipt(sessionId: string): string {
     return path.join(os.tmpdir(), `missionport-${crypto.createHash('sha256').update(sessionId).digest('hex').slice(0, 24)}`);
 }
 
+// ---- Block log: one line per refused prompt, so a person can judge whether each block was worth it ----
+
+export const LOG_FILE = '_blocks.csv';
+
+/**
+ * Adds a refused prompt to the log. Never saves what the prompt said. Returns a note if it could
+ * not be saved, and never throws: a full disk or a file open in Excel must not undo the block.
+ */
+export function logBlock(root: string, project: string, reason: string, now = new Date()): string {
+    try {
+        const file = path.join(missionDir(root), LOG_FILE);
+        const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+        const start = !before.trim() ? 'date,time,project,reason,caught or annoying,note\n' : before.endsWith('\n') ? '' : '\n';
+        const p = (n: number) => String(n).padStart(2, '0');
+        const cell = (s: string) => `"${s.replace(/\s+/g, ' ').replace(/"/g, '""')}"`;
+        fs.appendFileSync(file, `${start}${today(now)},${p(now.getHours())}:${p(now.getMinutes())},${cell(project)},${cell(reason)},,\n`);
+        return '';
+    } catch (e) { return ` (This block could not be saved to ${LOG_FILE}: ${(e as Error).message})`; }
+}
+
 /**
  * SessionStart loads the rules. UserPromptSubmit stops every prompt while the rules
  * are blocked, and delivers them if they were fixed or changed since the session began.
@@ -297,7 +317,7 @@ export function runHook(root: string, event: string, sessionId: string, now = ne
     const d = prepare(root, now);
     if (!d.ok) {
         const message = `MissionPort BLOCKED: ${d.why}. Open ${root} in VS Code, check the file and run Mark Reviewed, then send your prompt again.`;
-        if (event === 'UserPromptSubmit') { return { decision: 'block', reason: message }; }
+        if (event === 'UserPromptSubmit') { return { decision: 'block', reason: message + logBlock(root, d.project ?? '', d.why, now) }; }
         return {
             systemMessage: message,
             hookSpecificOutput: {
@@ -331,13 +351,16 @@ export function guard(tool: string, input: any): HookOutput {
     if (/(^|\/)\.missionport\/(_reviews\.json|claude-hook\.cjs|review-key\.pub)$/i.test(file)) {
         return decide('deny', 'MissionPort: only a person can approve rules, using Mark Reviewed in VS Code. Agents may not edit this file.');
     }
+    if (/(^|\/)\.missionport\/_blocks\.csv$/i.test(file)) {
+        return decide('deny', 'MissionPort: only a person can edit the block log. Agents may not edit this file.');
+    }
     if (/(^|\/)\.missionport\/_session\.json$/i.test(file)) {
         return decide('deny', 'MissionPort: only a person can change which rules are active, using Set Active Project in VS Code. Agents may not edit this file.');
     }
     if (/(^|\/)\.claude\/settings(\.local)?\.json$/i.test(file)) {
         return decide('ask', 'MissionPort: this file controls the hooks that check your rules. Approve only if you expected this change.');
     }
-    if (/^(Bash|PowerShell)$/.test(tool) && /_reviews\.json|_session\.json|claude-hook\.cjs|review-key\.pub|\.claude[\\/]+settings/i.test(String(input?.command ?? ''))) {
+    if (/^(Bash|PowerShell)$/.test(tool) && /_reviews\.json|_session\.json|_blocks\.csv|claude-hook\.cjs|review-key\.pub|\.claude[\\/]+settings/i.test(String(input?.command ?? ''))) {
         return decide('ask', 'MissionPort: this command mentions the files that check your rules. Approve only if you expected it.');
     }
     return {};
@@ -410,16 +433,20 @@ export function connectionProblem(root: string): string | undefined {
 }
 
 if (require.main === module) {
+    let input: any;
+    let root = '';
     try {
-        const input = JSON.parse(fs.readFileSync(0, 'utf8'));
-        const root = process.env.CLAUDE_PROJECT_DIR || input.cwd || process.cwd();
+        input = JSON.parse(fs.readFileSync(0, 'utf8'));
+        root = process.env.CLAUDE_PROJECT_DIR || input.cwd || process.cwd();
         const out = input.hook_event_name === 'PreToolUse'
             ? guard(input.tool_name, input.tool_input)
             : runHook(root, input.hook_event_name, input.session_id);
         process.stdout.write(JSON.stringify(out));
     } catch (e) {
         // Exit code 2 blocks the prompt or tool call, on every Claude Code version.
-        process.stderr.write(`MissionPort BLOCKED: its check crashed (${(e as Error).message}).`);
+        const why = `its check crashed (${(e as Error).message})`;
+        const note = root && input.hook_event_name === 'UserPromptSubmit' ? logBlock(root, '', why) : '';
+        process.stderr.write(`MissionPort BLOCKED: ${why}.${note}`);
         process.exitCode = 2;
     }
 }
