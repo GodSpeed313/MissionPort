@@ -122,7 +122,26 @@ PRECEDENCE (@priority: critical)
 
 ## Getting Started
 
-**Requirements:** Node.js 18+, VS Code 1.90+
+**You need:** VS Code 1.90+, Node.js 18+, and Claude Code 2.1.295 or later.
+
+### Install
+
+1. Download the `.vsix` file from the [latest release](https://github.com/GodSpeed313/MissionPort/releases/latest).
+2. In VS Code, open **Extensions**, click the **...** menu at the top of the panel, and choose **Install from VSIX...**
+3. Pick the file you downloaded. Reload VS Code if it asks.
+
+### Set up a project
+
+1. Open your project folder in VS Code.
+2. Add a `.md` file with your rules to a `.missionport/` folder, using the [format above](#context-file-format).
+3. Click the rocket icon, right-click your file, and choose **MissionPort: Mark Reviewed**. Read it first.
+4. If you have more than one rules file, right-click the one to use and choose **MissionPort: Set Active Project**.
+5. Press `Ctrl+Shift+P` (`Cmd+Shift+P` on a Mac) and run **MissionPort: Connect Claude Code**.
+6. Start a new Claude Code session in that folder.
+
+After updating the extension, run **Connect Claude Code** again in each project.
+
+### Run it from source
 
 ```bash
 npm install
@@ -130,8 +149,6 @@ npm test
 ```
 
 Press `F5` in VS Code (or **Run > Start Debugging**) to launch the Extension Development Host.
-
-Add `.md` files to a `.missionport/` folder in any workspace. The sidebar will detect them automatically. After updating the extension, run `Connect Claude Code` again to refresh the hook script.
 
 ---
 
