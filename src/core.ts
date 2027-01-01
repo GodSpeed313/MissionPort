@@ -386,15 +386,27 @@ function hookGroup(matcher?: string) {
     };
 }
 
-/** Puts current hooks into .claude/settings.json content, replacing older MissionPort ones and keeping the rest. */
-export function addHook(settings: any): any {
+/** Takes MissionPort's hooks out of settings content and leaves everything else as it was. */
+export function removeHook(settings: any): any {
     const next = JSON.parse(JSON.stringify(settings ?? {}));
-    next.hooks = next.hooks ?? {};
-    for (const { event, matcher } of HOOK_EVENTS) {
-        const others = (next.hooks[event] ?? [])
+    if (!JSON.stringify(next.hooks ?? {}).includes(HOOK_FILE)) { return next; }
+    for (const event of Object.keys(next.hooks)) {
+        if (!JSON.stringify(next.hooks[event]).includes(HOOK_FILE)) { continue; }
+        next.hooks[event] = next.hooks[event]
             .map((g: any) => ({ ...g, hooks: (g.hooks ?? []).filter((h: any) => !JSON.stringify(h).includes(HOOK_FILE)) }))
             .filter((g: any) => g.hooks.length);
-        next.hooks[event] = [...others, hookGroup(matcher)];
+        if (!next.hooks[event].length) { delete next.hooks[event]; }
+    }
+    if (!Object.keys(next.hooks).length) { delete next.hooks; }
+    return next;
+}
+
+/** Puts current hooks into .claude/settings.json content, replacing older MissionPort ones and keeping the rest. */
+export function addHook(settings: any): any {
+    const next = removeHook(settings);
+    next.hooks = next.hooks ?? {};
+    for (const { event, matcher } of HOOK_EVENTS) {
+        next.hooks[event] = [...(next.hooks[event] ?? []), hookGroup(matcher)];
     }
     return next;
 }
@@ -411,6 +423,24 @@ export function connectClaude(root: string): void {
     fs.copyFileSync(__filename, path.join(missionDir(root), HOOK_FILE));
     fs.mkdirSync(path.join(root, '.claude'), { recursive: true });
     fs.writeFileSync(path.join(root, '.claude', 'settings.json'), updated);
+}
+
+/**
+ * Undoes connectClaude. Returns false if there was nothing to undo. Mission files and reviews stay.
+ * Every settings file is read before any is written, and the script goes last: a hook that
+ * points at a missing script blocks every prompt.
+ */
+export function disconnectClaude(root: string): boolean {
+    const connected = ['settings.json', 'settings.local.json']
+        .map(name => ({ name, settings: readSettings(root, name) }))
+        .filter(f => JSON.stringify(f.settings.hooks ?? {}).includes(HOOK_FILE));
+    for (const { name, settings } of connected) {
+        fs.writeFileSync(path.join(root, '.claude', name), JSON.stringify(removeHook(settings), null, 2) + '\n');
+    }
+    const script = path.join(missionDir(root), HOOK_FILE);
+    const hadScript = fs.existsSync(script);
+    if (hadScript) { fs.unlinkSync(script); }
+    return connected.length > 0 || hadScript;
 }
 
 /** Why Claude Code isn't protected in a project that was connected, or undefined if all is well. */
