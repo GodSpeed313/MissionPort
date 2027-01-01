@@ -311,3 +311,42 @@ test('the guard keeps agents from rating their own blocks', () => {
     assert.equal(d('Edit', { file_path: 'C:\\p\\.missionport\\_blocks.csv' }), 'deny');
     assert.equal(d('Bash', { command: 'rm .missionport/_blocks.csv' }), 'ask');
 });
+test('disconnecting undoes connect exactly, keeps rules and reviews, and is repeatable', () => {
+    const root = project({ 'a.md': body() });
+    const file = path.join(root, '.claude', 'settings.json');
+    const mine = { model: 'x', hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'mine' }] }], Stop: [{ hooks: [{ type: 'command', command: 'also mine' }] }] } };
+    write(root, '.claude/settings.json', JSON.stringify(mine));
+    review(root, 'a');
+    core.connectClaude(root);
+    // Someone added their own hook to MissionPort's group.
+    const s = JSON.parse(fs.readFileSync(file, 'utf8'));
+    s.hooks.UserPromptSubmit[0].hooks.push({ type: 'command', command: 'shared' });
+    fs.writeFileSync(file, JSON.stringify(s));
+    assert.equal(core.disconnectClaude(root), true);
+    mine.hooks.UserPromptSubmit = [{ hooks: [{ type: 'command', command: 'shared' }] }];
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), mine);
+    assert.equal(fs.existsSync(path.join(root, '.missionport', 'claude-hook.cjs')), false);
+    assert.equal(first(root).status, 'ready');
+    assert.equal(core.connectionProblem(root), undefined);
+    assert.equal(core.disconnectClaude(root), false);
+    core.connectClaude(root);
+    assert.equal(core.connectionProblem(root), undefined);
+});
+test('disconnecting works in the states that lock people out', () => {
+    // No mission files left, script already deleted, hooks copied into local settings.
+    const root = project({});
+    core.connectClaude(root);
+    fs.copyFileSync(path.join(root, '.claude/settings.json'), path.join(root, '.claude/settings.local.json'));
+    fs.unlinkSync(path.join(root, '.missionport/claude-hook.cjs'));
+    assert.equal(core.disconnectClaude(root), true);
+    for (const f of ['settings.json', 'settings.local.json']) { assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, '.claude', f), 'utf8')), {}); }
+});
+test('disconnecting changes nothing if any settings file is broken', () => {
+    const root = project({ 'a.md': body() });
+    core.connectClaude(root);
+    const before = fs.readFileSync(path.join(root, '.claude/settings.json'), 'utf8');
+    write(root, '.claude/settings.local.json', '{oops');
+    assert.throws(() => core.disconnectClaude(root), /nothing was changed/);
+    assert.equal(fs.readFileSync(path.join(root, '.claude/settings.json'), 'utf8'), before);
+    assert.equal(fs.existsSync(path.join(root, '.missionport/claude-hook.cjs')), true);
+});

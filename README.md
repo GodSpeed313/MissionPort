@@ -43,7 +43,7 @@ MissionPort reads structured context files from a `.missionport/` folder in your
 
 ---
 
-## Current State: v0.2.3
+## Current State: v0.2.4
 
 NotebookLM is still a manual step: export what matters as Markdown and put it in `.missionport/`. MissionPort then checks each file and controls what reaches your agent.
 
@@ -60,6 +60,7 @@ NotebookLM is still a manual step: export what matters as Markdown and put it in
 
 - `Set Active Project`: choose the one project Claude Code receives
 - `Connect Claude Code`: load the active project at session start, and refuse prompts while it is blocked. It also offers to keep MissionPort's files out of git
+- `Disconnect Claude Code`: remove MissionPort's hooks and script from the project, keeping your rule files, reviews, block log and other hooks
 - `Pull Mission Context`: copy one or more projects to the clipboard, for Claude.ai and other chats
 - `Mark Reviewed`: record that you checked the rules, and what the project looked like when you did
 
@@ -141,6 +142,12 @@ PRECEDENCE (@priority: critical)
 
 After updating the extension, run **Connect Claude Code** again in each project.
 
+### Uninstall
+
+Run **MissionPort: Disconnect Claude Code** in each connected project first, then uninstall the extension. The hooks live in the project, so they keep blocking after the extension is gone.
+
+Already uninstalled? Delete the hooks that mention `claude-hook.cjs` from `.claude/settings.json`, then restart Claude Code.
+
 ### Run it from source
 
 ```bash
@@ -174,4 +181,6 @@ One folder. One source of truth. All AI surfaces read from here.
 
 ---
 
-MissionPort Concept Brief v1.4 | GodSpeed313 | May 2026
+## License
+
+[MIT](LICENSE)

@@ -62,7 +62,8 @@ export async function activate(context: vscode.ExtensionContext) {
         command('missionport.injectContext', pullContext),
         command('missionport.setActive', setActive),
         command('missionport.markReviewed', markReviewed),
-        command('missionport.connectClaude', connectClaude)
+        command('missionport.connectClaude', connectClaude),
+        command('missionport.disconnectClaude', disconnectClaude)
     );
     refresh();
 }
@@ -198,6 +199,20 @@ async function connectClaude() {
     core.connectClaude(r);
     await offerGitExclude(r);
     vscode.window.showInformationMessage('MissionPort: Connected. Start a new Claude Code session in this folder to load the active project.');
+}
+
+/** Works without mission files, so a project can always be unblocked. */
+async function disconnectClaude() {
+    const r = root();
+    if (!r) { throw new Error('Open the project folder first.'); }
+    const ok = await vscode.window.showWarningMessage(
+        'Disconnect MissionPort from Claude Code in this project?',
+        { modal: true, detail: `Folder: ${r}\n\nClaude Code will stop getting your rules here, and nothing will block it when they are out of date. Your rule files, reviews, block log and other hooks are kept.` },
+        'Disconnect');
+    if (!ok) { return; }
+    vscode.window.showInformationMessage(core.disconnectClaude(r)
+        ? 'MissionPort: Disconnected. Restart any open Claude Code sessions in this folder.'
+        : 'MissionPort: Claude Code was not connected in this project.');
 }
 
 class MissionPortProvider implements vscode.TreeDataProvider<MissionItem> {
